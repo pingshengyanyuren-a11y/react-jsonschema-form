@@ -102,6 +102,7 @@ import buildPlan, {
   seedsKey,
   restSeeds,
   tupleSeeds,
+  unevaluatedItemsSeeds,
   withoutKeys,
 } from './graph/mergePlan.ts';
 import type {
@@ -2801,7 +2802,13 @@ function innerItem<S extends StrictRJSFSchema>(
   const rest: unknown = schema[restKey];
   if (additionalItems !== AdditionalItemsHandling.Ignore && isObject(rest)) {
     // Past a tuple, what each declaration says of the items past its own, under whichever keyword it says it
-    const seeds = restKey !== UNEVALUATED_ITEMS_KEY && prefixLength > 0 ? restSeeds(view) : seedsAt(view, restKey);
+    const seeding = { ...view, seeds: view.field.seeds };
+    let seeds: readonly Seed[];
+    if (restKey === UNEVALUATED_ITEMS_KEY) {
+      seeds = unevaluatedItemsSeeds(seeding);
+    } else {
+      seeds = prefixLength > 0 ? restSeeds(seeding) : seedsAt(view, restKey);
+    }
     return { seeds, edge: 'item', fallback: rest };
   }
   return { seeds: [], edge: 'item', fallback: emptySchema<S>() };

@@ -60,6 +60,7 @@ import buildPlan, {
   seedsAt,
   restSeeds,
   tupleSeeds,
+  unevaluatedItemsSeeds,
   withoutKeys,
 } from './graph/mergePlan.ts';
 import type { MergePlan, OptionRequest, PlanInput, PlanPolicy, Seed, Seeding } from './graph/mergePlan.ts';
@@ -1084,7 +1085,7 @@ function buildView<S extends StrictRJSFSchema, F extends FormContextType>(
     'additionalItems',
     Array.isArray(items) ? past(additionalItems) : item(additionalItems, seedsAt(plan, 'additionalItems'), 'item'),
   );
-  setRows(UNEVALUATED_ITEMS_KEY, item(unevaluatedItems, seedsAt(plan, UNEVALUATED_ITEMS_KEY), 'item'));
+  setRows(UNEVALUATED_ITEMS_KEY, item(unevaluatedItems, unevaluatedItemsSeeds(plan), 'item'));
   for (const keyword of OPTION_KEYWORDS) {
     const options = merged[keyword];
     if (Array.isArray(options)) {

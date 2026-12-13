@@ -2539,10 +2539,206 @@ export default function retrieveSchemaTest(testValidator: TestValidatorType) {
         prefixItems: [tupleString],
         unevaluatedItems: false,
         if: true,
-        then: { unevaluatedItems: { minimum: 5 } },
+        then: { unevaluatedItems: { type: 'number', minimum: 5 } },
       };
-      expect(retrieved(schema, ['x']).unevaluatedItems).toEqual({ minimum: 5 });
+      const met = retrieved(schema, ['x']);
+      expect(met.unevaluatedItems).toEqual({ type: 'number', minimum: 5 });
+      expect(retrieveSchema({ validator: testValidator }, schemaOf(met.unevaluatedItems), schema, 6)).toEqual({
+        type: 'number',
+        minimum: 5,
+      });
     });
+    it('ends a tuple at a false position after merging allOf entries (#6073)', () => {
+      const schema: RJSFSchema = {
+        type: 'array',
+        items: [tupleString, tupleString],
+        if: true,
+        then: { items: [false] },
+        allOf: [{ items: [{ title: 'X' }, { title: 'Y' }] }],
+      };
+      const met = retrieved(schema, []);
+      expect(met).toEqual({ type: 'array', items: false });
+      expect(isTupleSchema(met)).toBe(false);
+    });
+    it("does not seed a position from a field's unevaluatedItems when its own allOf items evaluates it (#6073)", () => {
+      const schema: RJSFSchema = {
+        type: 'object',
+        properties: {
+          p: {
+            type: 'array',
+            prefixItems: [{}],
+            unevaluatedItems: { type: 'string', default: 'x' },
+            allOf: [{ items: { type: 'number', default: 3 } }],
+          },
+        },
+        if: true,
+        then: { properties: { p: { prefixItems: [{}, { title: 'U' }] } } },
+      };
+      const p = retrieveProperty(testValidator, retrieved(schema, { p: [] }), 'p', schema, []);
+      const position = schemaOf((p.prefixItems as unknown[])[1]);
+      expect(position).toEqual({ type: 'number', default: 3, title: 'U' });
+      expect(retrieveSchema({ validator: testValidator }, position, schema, 3)).toEqual({
+        type: 'number',
+        default: 3,
+        title: 'U',
+      });
+    });
+    it("merges and retrieves a position past an allOf entry's tuple from that entry's unevaluatedItems (#6073)", () => {
+      const schema: RJSFSchema = {
+        type: 'array',
+        prefixItems: [{}, { title: 'B' }],
+        allOf: [{ prefixItems: [{}], unevaluatedItems: { default: 4 } }],
+      };
+      const met = retrieved(schema, []);
+      const position = schemaOf((met.prefixItems as unknown[])[1]);
+      expect(position).toEqual({ title: 'B', default: 4 });
+      expect(retrieveSchema({ validator: testValidator }, position, schema)).toEqual({ title: 'B', default: 4 });
+      expect(retrieveSchema({ validator: testValidator }, schemaOf(met.items), schema)).toEqual({ default: 4 });
+    });
+    it("ends a tuple at an allOf entry's unevaluatedItems: false (#6073)", () => {
+      const schema: RJSFSchema = {
+        type: 'array',
+        prefixItems: [{}, { title: 'B' }],
+        allOf: [{ prefixItems: [{}], unevaluatedItems: false }],
+      };
+      const met = retrieved(schema, []);
+      expect(met).toEqual({ type: 'array', prefixItems: [true], items: false });
+    });
+    it("lets an allOf entry's own nested allOf evaluate positions before its unevaluatedItems (#6073)", () => {
+      const schema: RJSFSchema = {
+        type: 'array',
+        prefixItems: [{}, { title: 'B' }, { title: 'C' }],
+        allOf: [{ prefixItems: [{}], allOf: [{ prefixItems: [{}, {}] }], unevaluatedItems: { default: 4 } }],
+      };
+      const met = retrieved(schema, []);
+      expect(met.prefixItems).toEqual([true, { title: 'B' }, { title: 'C', default: 4 }]);
+      expect(retrieveSchema({ validator: testValidator }, schemaOf((met.prefixItems as unknown[])[1]), schema)).toEqual(
+        {
+          title: 'B',
+        },
+      );
+      expect(retrieveSchema({ validator: testValidator }, schemaOf((met.prefixItems as unknown[])[2]), schema)).toEqual(
+        {
+          title: 'C',
+          default: 4,
+        },
+      );
+    });
+    it("drops an allOf entry's unevaluatedItems beside its own items and leaves non-tuple unevaluatedItems intact (#6073)", () => {
+      const withRest: RJSFSchema = {
+        type: 'array',
+        prefixItems: [{}, { title: 'B' }],
+        allOf: [{ prefixItems: [{}], items: { default: 3 }, unevaluatedItems: { default: 4 } }],
+      };
+      const metWithRest = retrieved(withRest, []);
+      expect(metWithRest.prefixItems).toEqual([true, { title: 'B', default: 3 }]);
+      expect(metWithRest.unevaluatedItems).toBeUndefined();
+      expect(
+        retrieveSchema({ validator: testValidator }, schemaOf((metWithRest.prefixItems as unknown[])[1]), withRest),
+      ).toEqual({
+        title: 'B',
+        default: 3,
+      });
+      const bareEntry: RJSFSchema = {
+        type: 'array',
+        allOf: [{ unevaluatedItems: { default: 4 } }],
+      };
+      expect(retrieved(bareEntry, []).unevaluatedItems).toEqual({ default: 4 });
+      const falseAllOf: RJSFSchema = {
+        type: 'array',
+        unevaluatedItems: { default: 1 },
+        allOf: [false],
+      };
+      expect(shallowAllOfMerge(falseAllOf)).toBe(false);
+      const rootItemsWithEntryUnevaluated: RJSFSchema = {
+        type: 'array',
+        items: { type: 'string' },
+        allOf: [{ prefixItems: [{}], unevaluatedItems: { minLength: 2 } }],
+      };
+      const metRootItems = retrieved(rootItemsWithEntryUnevaluated, []);
+      expect(metRootItems.items).toEqual({ type: 'string', minLength: 2 });
+      expect(
+        retrieveSchema({ validator: testValidator }, schemaOf(metRootItems.items), rootItemsWithEntryUnevaluated),
+      ).toEqual({ type: 'string', minLength: 2 });
+      const withOwnItemsAndParentItems: RJSFSchema = {
+        type: 'object',
+        properties: {
+          p: {
+            type: 'array',
+            prefixItems: [tupleString],
+            unevaluatedItems: { type: 'number', default: 3 },
+          },
+        },
+        if: true,
+        then: { properties: { p: { items: { minimum: 5 } } } },
+      };
+      const p = retrieveProperty(
+        testValidator,
+        retrieved(withOwnItemsAndParentItems, { p: [] }),
+        'p',
+        withOwnItemsAndParentItems,
+        [],
+      );
+      expect(p.unevaluatedItems).toEqual({ type: 'number', default: 3 });
+      expect(
+        retrieveSchema({ validator: testValidator }, schemaOf(p.unevaluatedItems), withOwnItemsAndParentItems),
+      ).toEqual({
+        type: 'number',
+        default: 3,
+      });
+    });
+    it.each<[string, RJSFSchema, RJSFSchema]>([
+      [
+        'directly',
+        {
+          $defs: { pair: { type: 'array', prefixItems: [tupleString] } },
+          type: 'object',
+          properties: { p: { $ref: '#/$defs/pair', unevaluatedItems: { type: 'number', default: 3 } } },
+          if: true,
+          then: { properties: { p: { prefixItems: [{}, { title: 'Width' }] } } },
+        },
+        { type: 'number', default: 3, title: 'Width' },
+      ],
+      [
+        'through a nested $ref with sibling keywords',
+        {
+          $defs: {
+            inner: { type: 'array', prefixItems: [tupleString] },
+            outer: { $ref: '#/$defs/inner', minItems: 1 },
+          },
+          type: 'object',
+          properties: { p: { $ref: '#/$defs/outer', unevaluatedItems: { type: 'number', default: 3 } } },
+          if: true,
+          then: { properties: { p: { prefixItems: [{}, { title: 'Width' }] } } },
+        },
+        { type: 'number', default: 3, title: 'Width' },
+      ],
+      [
+        'without overriding a target unevaluatedItems that evaluates the position first',
+        {
+          $defs: {
+            pair: {
+              type: 'array',
+              prefixItems: [tupleString],
+              unevaluatedItems: { type: 'string', default: 'inner' },
+            },
+          },
+          type: 'object',
+          properties: { p: { $ref: '#/$defs/pair', unevaluatedItems: { type: 'number', default: 3 } } },
+          if: true,
+          then: { properties: { p: { prefixItems: [{}, { title: 'Width' }] } } },
+        },
+        { type: 'string', default: 'inner', title: 'Width' },
+      ],
+    ])(
+      'retrieves a position past a $ref tuple from unevaluatedItems beside the $ref %s (#6073)',
+      (_, schema, expected) => {
+        const p = retrieveProperty(testValidator, retrieved(schema, { p: [] }), 'p', schema, []);
+        const position = schemaOf((p.prefixItems as unknown[])[1]);
+        expect(position).toEqual(expected);
+        expect(retrieveSchema({ validator: testValidator }, position, schema)).toEqual(expected);
+      },
+    );
     it("keeps a single items schema where a then's items is true (#6023)", () => {
       const schema: RJSFSchema = { type: 'array', items: tupleString, if: true, then: { items: true } };
       expect(retrieved(schema, ['x']).items).toEqual(tupleString);

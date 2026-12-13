@@ -102,6 +102,24 @@ function rewriteUnevaluated(schema: JSONSchema7): JSONSchema7 {
   return { ...rest, additionalProperties };
 }
 
+/** Returns `schema` with its `unevaluatedItems` as the `additionalItems` it equals beside a tuple where nothing applies
+ * a subschema in place beside it, or dropped beside an `additionalItems` of its own, which leaves it no item to see
+ */
+function rewriteUnevaluatedItems(schema: JSONSchema7Definition, isPartial: boolean): JSONSchema7Definition {
+  if (
+    typeof schema === 'boolean' ||
+    Reflect.get(schema, 'unevaluatedItems') === undefined ||
+    !Array.isArray(schema.items) ||
+    isPartial ||
+    IN_PLACE_KEYS.some((key) => Reflect.get(schema, key) !== undefined) ||
+    hasSchemaDependency(schema)
+  ) {
+    return schema;
+  }
+  const { unevaluatedItems, ...rest } = schema as JSONSchema7 & { unevaluatedItems: JSONSchema7Definition };
+  return rest.additionalItems == null ? { ...rest, additionalItems: unevaluatedItems } : rest;
+}
+
 /** The depth of the pair being merged, the entries of an `allOf` being at 1, and the deepest depth below the pair whose
  * `additionalProperties` the post-step checks, see `withoutClosedAdditionalProperties()`
  */
@@ -207,7 +225,10 @@ function allOfSchemas(schema: JSONSchema7Definition): JSONSchema7Definition[] {
   if (typeof schema === 'boolean' || schema.allOf === undefined) {
     return [schema];
   }
-  if (Reflect.get(schema, 'unevaluatedProperties') !== undefined) {
+  if (
+    Reflect.get(schema, 'unevaluatedProperties') !== undefined ||
+    Reflect.get(schema, 'unevaluatedItems') !== undefined
+  ) {
     return [shallowAllOfMerge(schema)];
   }
   const { allOf, ...rest } = schema;
@@ -491,6 +512,28 @@ function mergeReadable(own: JSONSchema7, branch: JSONSchema7): JSONSchema7Defini
   }
 }
 
+/** Ends a merged draft-07 tuple at its first `false` position and normalizes boolean positions, then restores
+ * `prefixItems` keys when `prefixed` is true
+ */
+function endTuple(merged: JSONSchema7Definition, prefixed: boolean): JSONSchema7Definition {
+  if (typeof merged === 'boolean' || !Array.isArray(merged.items)) {
+    return merged;
+  }
+  // A `false` position allows no item from there on, and an empty tuple is no valid schema, where `items: false`
+  // allows no item alike
+  const end = merged.items.indexOf(false);
+  if (end === 0) {
+    const { additionalItems: _, ...rest } = merged;
+    return { ...rest, items: false };
+  }
+  // A tuple `items` holding a boolean isn't read as a tuple, see `isFixedItems()`, so a `true` is the `{}` it means
+  const items = (end < 0 ? merged.items : merged.items.slice(0, end)).map((position) =>
+    position === true && !prefixed ? {} : position,
+  );
+  const next = { ...merged, items, ...(end > 0 && { additionalItems: false }) };
+  return prefixed ? swapTupleKeys(next, true) : next;
+}
+
 /** Returns the schema a value meets where it meets `own`, a field's schema, and `branch`, one a `then`, an `else`, a
  * `dependencies` entry or a chosen `anyOf`/`oneOf` option declares for the same field. The two are merged keyword by
  * keyword as the entries of an `allOf` are, so a bound keeps the stricter, the `required` of both hold, a tuple is met
@@ -539,18 +582,7 @@ export function mergeBranchPair(
     if (branch.items === undefined && branch.prefixItems === undefined) {
       return swapTupleKeys(merged, prefixed);
     }
-    // A `false` position allows no item from there on, and an empty tuple is no valid schema, where `items: false`
-    // allows no item alike
-    const end = merged.items.indexOf(false);
-    if (end === 0) {
-      const { additionalItems: _, ...rest } = merged;
-      return { ...rest, items: false };
-    }
-    // A tuple `items` holding a boolean isn't read as a tuple, see `isFixedItems()`, so a `true` is the `{}` it means
-    const items = (end < 0 ? merged.items : merged.items.slice(0, end)).map((position) =>
-      position === true && !prefixed ? {} : position,
-    );
-    return swapTupleKeys({ ...merged, items, ...(end > 0 && { additionalItems: false }) }, prefixed);
+    return endTuple(merged, prefixed);
   } finally {
     nestedBranch = outer;
   }
@@ -1017,10 +1049,13 @@ export function closeOver(
  * const merged = shallowAllOfMerge(schema); // schema.allOf is merged into the parent schema
  */
 export default function shallowAllOfMerge(schema: JSONSchema7Definition): JSONSchema7Definition {
-  // The schema's own `unevaluatedProperties` sees the annotations of its entries, so it is set aside and put back,
-  // unless an `additionalProperties` or `unevaluatedProperties` of one of them leaves it no key to see
-  const { unevaluatedProperties, ...own } = schema as JSONSchema7 & { unevaluatedProperties?: JSONSchema7Definition };
-  const schemas = allOfSchemas(unevaluatedProperties === undefined ? schema : own);
+  // The schema's own `unevaluatedProperties` and `unevaluatedItems` see the annotations of its entries, so they are set
+  // aside and put back unless an entry leaves them nothing to see
+  const { unevaluatedProperties, unevaluatedItems, ...own } = schema as JSONSchema7 & {
+    unevaluatedProperties?: JSONSchema7Definition;
+    unevaluatedItems?: JSONSchema7Definition;
+  };
+  const schemas = allOfSchemas(unevaluatedProperties === undefined && unevaluatedItems === undefined ? schema : own);
   const objects = schemas.filter((entry) => typeof entry !== 'boolean');
   const isPrefixTuple =
     objects.some((entry) => Array.isArray(entry.prefixItems)) &&
@@ -1028,10 +1063,20 @@ export default function shallowAllOfMerge(schema: JSONSchema7Definition): JSONSc
       (entry) =>
         Array.isArray(entry.items) || (Array.isArray(entry.prefixItems) && entry.additionalItems !== undefined),
     );
-  const merged = isPrefixTuple
-    ? swapTupleKeys(mergeArrayOfSchemaDefinitions(schemas.map((entry) => swapTupleKeys(entry))), true)
-    : mergeArrayOfSchemaDefinitions(schemas);
+  const prepared = schemas.map((entry) =>
+    rewriteUnevaluatedItems(
+      isPrefixTuple ? swapTupleKeys(entry) : entry,
+      typeof entry === 'object' && partial.has(entry),
+    ),
+  );
+  const merged = endTuple(mergeArrayOfSchemaDefinitions(prepared), isPrefixTuple);
   const seesNothing = objects.some((entry) => additionalPropertiesKeywordName(entry) !== undefined);
+  const seesNoItems = objects.some(
+    (entry) =>
+      (entry.items !== undefined && !Array.isArray(entry.items)) ||
+      (Array.isArray(entry.items) && entry.additionalItems !== undefined) ||
+      Reflect.get(entry, 'unevaluatedItems') !== undefined,
+  );
   // An entry's `unevaluatedProperties: false` the merge kept as a keyword lands on the merged schema, where it would
   // read as seeing the keys the other entries declare. An option a merge of lists builds is read the same way, see
   // `mergeOptionLists()`
@@ -1039,9 +1084,15 @@ export default function shallowAllOfMerge(schema: JSONSchema7Definition): JSONSc
     withoutClosedAdditionalProperties(merged, objects, objects),
     ...closersOf(objects.filter((entry) => rewriteUnevaluated(entry) === entry)),
   );
-  return unevaluatedProperties === undefined || seesNothing || typeof open === 'boolean'
+  const keepProperties = unevaluatedProperties !== undefined && !seesNothing;
+  const keepItems = unevaluatedItems !== undefined && !seesNoItems;
+  return (!keepProperties && !keepItems) || typeof open === 'boolean'
     ? open
-    : { ...open, unevaluatedProperties };
+    : {
+        ...open,
+        ...(keepProperties && { unevaluatedProperties }),
+        ...(keepItems && { unevaluatedItems }),
+      };
 }
 
 /** The meta-data keywords a branch's option relabels a field's option by, where the pair's constraints are both's */

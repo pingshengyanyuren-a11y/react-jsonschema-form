@@ -18721,7 +18721,190 @@ export default function getDefaultFormStateTest(testValidator: TestValidatorType
           },
           [undefined, undefined, 3],
         ],
+        [
+          "an allOf entry's own unevaluatedItems past that entry's shorter tuple (#6073)",
+          {
+            type: 'array',
+            prefixItems: [{}, {}],
+            allOf: [{ prefixItems: [{}], unevaluatedItems: { default: 4 } }],
+          },
+          [undefined, 4],
+        ],
+        [
+          "a parent's then past a $ref tuple, from unevaluatedItems beside the $ref (#6073)",
+          {
+            $defs: { pair: { type: 'array', prefixItems: [{ type: 'string' }] } },
+            type: 'object',
+            properties: { p: { $ref: '#/$defs/pair', unevaluatedItems: { type: 'number', default: 3 } } },
+            if: true,
+            then: { properties: { p: { prefixItems: [{}, { title: 'Width' }] } } },
+          },
+          { p: [undefined, 3] },
+        ],
+        [
+          "a parent's then past a nested $ref tuple, from unevaluatedItems beside the outer $ref (#6073)",
+          {
+            $defs: {
+              inner: { type: 'array', prefixItems: [{ type: 'string' }] },
+              outer: { $ref: '#/$defs/inner', minItems: 1 },
+            },
+            type: 'object',
+            properties: { p: { $ref: '#/$defs/outer', unevaluatedItems: { type: 'number', default: 3 } } },
+            if: true,
+            then: { properties: { p: { prefixItems: [{}, { title: 'Width' }] } } },
+          },
+          { p: [undefined, 3] },
+        ],
+        [
+          "a parent's then past a $ref tuple whose target also declares unevaluatedItems (#6073)",
+          {
+            $defs: {
+              pair: {
+                type: 'array',
+                prefixItems: [{ type: 'string' }],
+                unevaluatedItems: { type: 'string', default: 'inner' },
+              },
+            },
+            type: 'object',
+            properties: { p: { $ref: '#/$defs/pair', unevaluatedItems: { type: 'number', default: 3 } } },
+            if: true,
+            then: { properties: { p: { prefixItems: [{}, { title: 'Width' }] } } },
+          },
+          { p: [undefined, 'inner'] },
+        ],
       ])("fills a position past the field's own tuple that %s", (_, schema, expected) => {
+        expect(getDefaultFormState({ validator: testValidator }, { schema, rootSchema: schema })).toEqual(expected);
+      });
+
+      it("does not fill from a field's unevaluatedItems when its own allOf items evaluates the position (#6073)", () => {
+        const schema: RJSFSchema = {
+          type: 'object',
+          properties: {
+            p: {
+              type: 'array',
+              prefixItems: [{}],
+              unevaluatedItems: { type: 'string', default: 'x' },
+              allOf: [{ items: { type: 'number', default: 3 } }],
+            },
+          },
+          if: true,
+          then: { properties: { p: { prefixItems: [{}, { title: 'U' }] } } },
+        };
+        expect(getDefaultFormState({ validator: testValidator }, { schema, rootSchema: schema })).toEqual({
+          p: [undefined, undefined],
+        });
+        expect(
+          getDefaultFormState(
+            { validator: testValidator, defaultFormStateBehavior: { allOf: 'populateDefaults' } },
+            { schema, rootSchema: schema },
+          ),
+        ).toEqual({ p: [3, 3] });
+      });
+
+      it.each<[string, RJSFSchema, unknown]>([
+        [
+          'an unmerged allOf entry with no item evaluators still lets unevaluatedItems fill',
+          {
+            type: 'object',
+            properties: {
+              p: {
+                type: 'array',
+                prefixItems: [{}],
+                unevaluatedItems: { type: 'string', default: 'x' },
+                allOf: [true, { minItems: 1 }],
+              },
+            },
+            if: true,
+            then: { properties: { p: { prefixItems: [{}, { title: 'U' }] } } },
+          },
+          { p: [undefined, 'x'] },
+        ],
+        [
+          'an unmerged allOf tuple entry covering the position suppresses unevaluatedItems',
+          {
+            type: 'object',
+            properties: {
+              p: {
+                type: 'array',
+                prefixItems: [{}],
+                unevaluatedItems: { type: 'string', default: 'x' },
+                allOf: [{ items: [{}, {}] }],
+              },
+            },
+            if: true,
+            then: { properties: { p: { prefixItems: [{}, { title: 'U' }] } } },
+          },
+          { p: [undefined, undefined] },
+        ],
+        [
+          'an unmerged allOf entry with a $ref to items suppresses unevaluatedItems',
+          {
+            $defs: { nums: { items: { type: 'number', default: 3 } } },
+            type: 'object',
+            properties: {
+              p: {
+                type: 'array',
+                prefixItems: [{}],
+                unevaluatedItems: { type: 'string', default: 'x' },
+                allOf: [{ $ref: '#/$defs/nums' }],
+              },
+            },
+            if: true,
+            then: { properties: { p: { prefixItems: [{}, { title: 'U' }] } } },
+          },
+          { p: [undefined, undefined] },
+        ],
+        [
+          'an unmerged allOf entry with nested allOf tuple + additionalItems suppresses unevaluatedItems',
+          {
+            type: 'object',
+            properties: {
+              p: {
+                type: 'array',
+                prefixItems: [{}],
+                unevaluatedItems: { type: 'string', default: 'x' },
+                allOf: [{ allOf: [{ items: [{}], additionalItems: { type: 'number', default: 3 } }] }],
+              },
+            },
+            if: true,
+            then: { properties: { p: { prefixItems: [{}, { title: 'U' }] } } },
+          },
+          { p: [undefined, undefined] },
+        ],
+        [
+          'an unmerged allOf entry with unevaluatedItems suppresses the outer unevaluatedItems',
+          {
+            type: 'object',
+            properties: {
+              p: {
+                type: 'array',
+                prefixItems: [{}],
+                unevaluatedItems: { type: 'string', default: 'x' },
+                allOf: [{ prefixItems: [{}], unevaluatedItems: { type: 'number', default: 3 } }],
+              },
+            },
+            if: true,
+            then: { properties: { p: { prefixItems: [{}, { title: 'U' }] } } },
+          },
+          { p: [undefined, undefined] },
+        ],
+        [
+          'a field with its own items beside unevaluatedItems uses items rather than unevaluatedItems',
+          {
+            type: 'object',
+            properties: {
+              p: {
+                type: 'array',
+                items: { type: 'number', default: 3 },
+                unevaluatedItems: { type: 'string', default: 'x' },
+              },
+            },
+            if: true,
+            then: { properties: { p: { prefixItems: [{}, { title: 'U' }] } } },
+          },
+          { p: [3, 3] },
+        ],
+      ])('checks unmerged allOf evaluators for unevaluatedItems: %s (#6073)', (_, schema, expected) => {
         expect(getDefaultFormState({ validator: testValidator }, { schema, rootSchema: schema })).toEqual(expected);
       });
 

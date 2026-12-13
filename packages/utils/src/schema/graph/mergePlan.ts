@@ -1830,7 +1830,7 @@ class PlanBuilder<S extends StrictRJSFSchema, F extends FormContextType> {
     const own = { ...part, schema: markedAs(withoutKeys(part.schema, ALL_OF_KEY), part.schema) };
     let entries: (Part<S> | undefined)[];
     try {
-      entries = members.map(([, member]) => {
+      entries = members.map(([, member], index) => {
         this.enclosing = [
           ...outer,
           own.schema,
@@ -1841,7 +1841,10 @@ class PlanBuilder<S extends StrictRJSFSchema, F extends FormContextType> {
         ];
         this.closing = [...outerClosing, ...this.allOfOthers(provider, member)];
         const expanded = this.expand(member, provider.refPath, 'allOf', dependencyKey);
-        return expanded === undefined ? undefined : scopedPart(expanded, `a${member}`);
+        if (expanded === undefined) {
+          return undefined;
+        }
+        return provider.node.conjunctionOf !== undefined && index === 0 ? expanded : scopedPart(expanded, `a${member}`);
       });
     } finally {
       this.enclosing = outer;
@@ -2647,15 +2650,129 @@ function singleSeeds<S extends StrictRJSFSchema>(
   return keyword === undefined ? [] : seedsAt({ graph, chains: [chain] }, keyword);
 }
 
+/** Whether `id`, an unmerged `allOf` member, evaluates item `index` (or every item when `index` is undefined) */
+function evaluatesInAllOf<S extends StrictRJSFSchema>(graph: SchemaGraph<S>, id: NodeId, index?: number): boolean {
+  const node = graph.node(id);
+  if (node.kind !== 'schema') {
+    return false;
+  }
+  const { items, prefixItems, additionalItems } = node.raw;
+  const tuple = [prefixItems, items].find(Array.isArray);
+  const all =
+    (items !== undefined && !Array.isArray(items)) ||
+    (Array.isArray(items) && additionalItems !== undefined) ||
+    Reflect.get(node.raw, UNEVALUATED_ITEMS_KEY) !== undefined;
+  if (all || (index !== undefined && tuple !== undefined && index < tuple.length)) {
+    return true;
+  }
+  const target = asTarget(graph, node);
+  const next = [
+    ...(target.ref === undefined ? [] : [target.ref]),
+    ...graph.subschemas(target.id, ALL_OF_KEY).map(([, member]) => member),
+  ];
+  return next.some((member) => evaluatesInAllOf(graph, member, index));
+}
+
+/** Returns whether `other` lies strictly inside `scope` without crossing any step in `parentSteps` */
+function isInnerScope(scope: Scope, other: Scope, parentSteps: ReadonlySet<string>): boolean {
+  return (
+    other.length > scope.length &&
+    scope.every((step, at) => other[at] === step) &&
+    !other.slice(scope.length).some((step) => parentSteps.has(step))
+  );
+}
+
+/** Whether `chain`'s `unevaluatedItems` applies to item `index` (or items past all tuples where `index` is undefined),
+ * i.e. nothing on `chain` itself or strictly inside `chain`'s own scope evaluates that item
+ */
+function unevaluatedItemsApplies<S extends StrictRJSFSchema>(
+  seeding: Seeding<S> & { readonly seeds: readonly Seed[] },
+  chain: Keywords<S>,
+  parentSteps: ReadonlySet<string>,
+  index?: number,
+): boolean {
+  const provider = chain.get(UNEVALUATED_ITEMS_KEY);
+  if (provider === undefined) {
+    return false;
+  }
+  const ownTuple = tupleOf(chain);
+  if (ownTuple !== undefined ? chain.get(ownTuple.restKey) !== undefined : chain.get(ITEMS_KEY) !== undefined) {
+    return false;
+  }
+  const scope = provider.scope ?? [];
+  const ownFalse = Reflect.get(provider.node.raw, UNEVALUATED_ITEMS_KEY) === false;
+  const evaluated = seeding.chains.some((other) => {
+    if (other === chain) {
+      return false;
+    }
+    const otherTuple = tupleOf(other);
+    if (otherTuple !== undefined) {
+      if (
+        isInnerScope(scope, otherTuple.scope, parentSteps) &&
+        ((index !== undefined && index < otherTuple.length) || other.get(otherTuple.restKey) !== undefined)
+      ) {
+        return true;
+      }
+    } else {
+      const itemsProvider = other.get(ITEMS_KEY);
+      if (itemsProvider !== undefined && isInnerScope(scope, itemsProvider.scope ?? [], parentSteps)) {
+        return true;
+      }
+    }
+    const otherUnevaluated = other.get(UNEVALUATED_ITEMS_KEY);
+    const otherScope = otherUnevaluated?.scope ?? [];
+    return (
+      otherUnevaluated !== undefined &&
+      Reflect.get(otherUnevaluated.node.raw, UNEVALUATED_ITEMS_KEY) !== true &&
+      isInnerScope(scope, otherScope, parentSteps) &&
+      (ownFalse || otherScope[scope.length].startsWith('a'))
+    );
+  });
+  if (evaluated) {
+    return false;
+  }
+  const allOf = chain.get(ALL_OF_KEY);
+  if (allOf !== undefined) {
+    const members = seeding.graph.subschemas(allOf.node.id, ALL_OF_KEY);
+    const expanded = (member: NodeId) =>
+      seeding.chains.some((other) => [...other.values()].some(({ scope: s }) => s?.includes(`a${member}`)));
+    if (members.some(([, member]) => !expanded(member) && evaluatesInAllOf(seeding.graph, member, index))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Returns the seeds of the `unevaluatedItems` schemas that still apply to items past the field's tuples, leaving out
+ * any `unevaluatedItems` whose own inner branches or `allOf` entries already evaluate every item
+ *
+ * @param seeding - The array field's graph, chains and seeds
+ * @returns - The seeds of an unevaluated item, in merge order
+ */
+export function unevaluatedItemsSeeds<S extends StrictRJSFSchema = RJSFSchema>(
+  seeding: Seeding<S> & { readonly seeds: readonly Seed[] },
+): Seed[] {
+  const parentSteps = new Set(seeding.seeds.flatMap(({ scope }) => scope ?? []));
+  return seeding.chains.flatMap((chain) =>
+    unevaluatedItemsApplies(seeding, chain, parentSteps)
+      ? seedsAt({ graph: seeding.graph, chains: [chain] }, UNEVALUATED_ITEMS_KEY)
+      : [],
+  );
+}
+
 /** Returns the seeds of the items past a tuple: what each chain declares for the items past its own, or for every item
  * where it declares no tuple. An `additionalItems` schema beside no `items` describes no item, and `mergeBranchPair()`
  * meets it with the tuple's only where it is a branch's merged over a tuple, see `mergeLevel()`: one declared beside
  * the branch, not in an `allOf` entry conjoined after it, or anywhere for a chosen option, merged over the whole field
  *
- * @param seeding - The array field's graph and chains
+ * @param seeding - The array field's graph, chains and seeds
  * @returns - The seeds of an item past the tuple, in merge order
  */
-export function restSeeds<S extends StrictRJSFSchema = RJSFSchema>({ graph, chains }: Seeding<S>): Seed[] {
+export function restSeeds<S extends StrictRJSFSchema = RJSFSchema>(
+  seeding: Seeding<S> & { readonly seeds: readonly Seed[] },
+): Seed[] {
+  const { graph, chains } = seeding;
+  const parentSteps = new Set(seeding.seeds.flatMap(({ scope }) => scope ?? []));
   const tuples = chains.flatMap((chain) => tupleOf(chain) ?? []);
   const overTuple = (scope: Scope) =>
     scope.some((step, depth) => {
@@ -2673,22 +2790,31 @@ export function restSeeds<S extends StrictRJSFSchema = RJSFSchema>({ graph, chai
   return chains.flatMap((chain) => {
     const tuple = tupleOf(chain);
     const lone = chain.get(ITEMS_KEY) === undefined ? chain.get(ADDITIONAL_ITEMS_KEY) : undefined;
-    return tuple
-      ? seedsAt({ graph, chains: [chain] }, tuple.restKey)
-      : singleSeeds(
-          graph,
-          chain,
-          lone && isSchemaObject(Reflect.get(lone.node.raw, ADDITIONAL_ITEMS_KEY)) && overTuple(lone.scope ?? [])
-            ? ADDITIONAL_ITEMS_KEY
-            : undefined,
-        );
+    if (tuple) {
+      const rest = seedsAt({ graph, chains: [chain] }, tuple.restKey);
+      if (rest.length > 0) {
+        return rest;
+      }
+      const fromAllOf = tuple.scope.some((step) => step.startsWith('a') && !parentSteps.has(step));
+      return fromAllOf && unevaluatedItemsApplies(seeding, chain, parentSteps)
+        ? seedsAt({ graph, chains: [chain] }, UNEVALUATED_ITEMS_KEY)
+        : [];
+    }
+    return singleSeeds(
+      graph,
+      chain,
+      lone && isSchemaObject(Reflect.get(lone.node.raw, ADDITIONAL_ITEMS_KEY)) && overTuple(lone.scope ?? [])
+        ? ADDITIONAL_ITEMS_KEY
+        : undefined,
+    );
   });
 }
 
 /** Returns the seeds of a tuple's item at `index`: under `prefixItems`, or under `items` in a chain that holds a list
- * there, and past a chain's tuple what it declares for the items past it, as `mergeListsOver()` fills that position:
- * a branch's `unevaluatedItems` where it declares neither, and the field's own where only a parent's branch, one the
- * field's seeds are scoped by, reaches the position. A chain declaring no tuple seeds it by its one `items` schema
+ * there, and past a chain's tuple what it declares for the items past it, as `mergeListsOver()` and
+ * `shallowAllOfMerge()` fill that position: an `unevaluatedItems` of a tuple (including one declared beside a `$ref` to
+ * a tuple) whenever nothing inside that chain's own scope evaluates `index`. A chain declaring no tuple seeds it by its
+ * one `items` schema
  *
  * @param seeding - The array field's graph, chains and seeds
  * @param index - The item's index
@@ -2700,42 +2826,33 @@ export function tupleSeeds<S extends StrictRJSFSchema = RJSFSchema>(
   index: number,
   chains = seeding.chains,
 ): Seed[] {
-  const parentSteps = new Set(seeding.seeds.flatMap(({ scope }) => scope ?? []).filter((step) => step.startsWith('b')));
+  const parentSteps = new Set(seeding.seeds.flatMap(({ scope }) => scope ?? []));
   const tuples = seeding.chains.flatMap((chain) => tupleOf(chain) ?? []);
-  // A parent's step is a branch merged over the field only beside a tuple declared outside it, as `mergeSeeds()` merges
-  const isBranch = (scope: Scope) =>
-    scope.some(
-      (step) => step.startsWith('b') && (!parentSteps.has(step) || tuples.some((other) => !other.scope.includes(step))),
-    );
-  const outside = (scope: Scope, other: Scope) => other.some((step) => parentSteps.has(step) && !scope.includes(step));
-  // A tuple on the field itself that reaches the position evaluates it, as `mergeListsOver()` merges it in first
-  const reachedFromParent = (scope: Scope) => {
-    const reaching = tuples.filter((other) => index < other.length);
-    return reaching.length > 0 && reaching.every((other) => outside(scope, other.scope));
-  };
-  // A branch inside a chain's own declaration is merged into it before it is met, so its tuple evaluates the position
-  const evaluatedInside = (scope: Scope) =>
-    tuples.some(
-      (other) =>
-        index < other.length &&
-        other.scope.length > scope.length &&
-        scope.every((step, at) => other.scope[at] === step) &&
-        !outside(scope, other.scope),
-    );
   return chains.flatMap((chain) => {
     const tuple = tupleOf(chain);
-    if (tuple === undefined) {
-      return singleSeeds(seeding.graph, chain);
-    }
     const own = { graph: seeding.graph, chains: [chain] };
+    if (tuple === undefined) {
+      const single = singleSeeds(seeding.graph, chain);
+      if (single.length > 0) {
+        return single;
+      }
+      const provider = chain.get(UNEVALUATED_ITEMS_KEY);
+      if (
+        provider !== undefined &&
+        tuples.some((other) => isInnerScope(provider.scope ?? [], other.scope, parentSteps)) &&
+        unevaluatedItemsApplies(seeding, chain, parentSteps, index)
+      ) {
+        return seedsAt(own, UNEVALUATED_ITEMS_KEY);
+      }
+      return [];
+    }
     if (index < tuple.length) {
       return seedsAt(own, tuple.keyword, String(index));
     }
-    const unevaluated =
-      chain.get(tuple.restKey) === undefined &&
-      !evaluatedInside(tuple.scope) &&
-      (isBranch(tuple.scope) || reachedFromParent(tuple.scope));
-    return seedsAt(own, unevaluated ? UNEVALUATED_ITEMS_KEY : tuple.restKey);
+    return seedsAt(
+      own,
+      unevaluatedItemsApplies(seeding, chain, parentSteps, index) ? UNEVALUATED_ITEMS_KEY : tuple.restKey,
+    );
   });
 }
 
